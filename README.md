@@ -53,4 +53,6 @@ The repository includes the app manifest, source modules, and build assets. The 
 
 ## License
 
-MIT License. See [LICENSE](LICENSE).
+Signalmon's current repository source is licensed under the GNU General Public License, version 3 only (GPL-3.0-only). See [LICENSE](LICENSE).
+
+Earlier versions previously released under the MIT License remain available under their original terms.
