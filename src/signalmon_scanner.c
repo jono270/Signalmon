@@ -49,7 +49,9 @@ struct SignalmonScanner {
     SubGhzEnvironment* subghz_env;
     SubGhzReceiver* subghz_receiver;
     volatile uint32_t subghz_edges;
+    volatile uint32_t subghz_raw_hash;
     uint32_t subghz_burst_start_ms;
+    volatile uint32_t nfc_proto_fallback_hash;
 };
 
 static uint32_t hash_tag_prefix(uint8_t tag_byte) {
@@ -57,36 +59,68 @@ static uint32_t hash_tag_prefix(uint8_t tag_byte) {
 }
 
 /* --------------------- NFC callbacks (ephemeral UID hash) --------------------- */
+static bool nfc_proto_is_uid_poller(NfcProtocol proto) {
+    return (
+        proto == NfcProtocolIso14443_3a ||
+        proto == NfcProtocolIso14443_3b ||
+        proto == NfcProtocolIso15693_3 ||
+        proto == NfcProtocolFelica);
+}
+
 static void nfc_scan_cb(NfcScannerEvent event, void* context) {
     SignalmonScanner* s = (SignalmonScanner*)context;
     if(!s || !s->active) return;
     if(event.type == NfcScannerEventTypeDetected) {
         if(event.data.protocol_num > 0) {
-            /* Pick the first supported detected protocol and switch to poller on main loop. */
-            s->nfc_pending_proto = event.data.protocols[0];
-            s->nfc_need_poll = 1;
+            /* Compute a fallback protocol-list hash so even unusual tags still work. */
+            uint32_t fh = hash_tag_prefix('n');
+            NfcProtocol chosen = event.data.protocols[0];
+            bool found_poller = false;
+            for(size_t i = 0; i < event.data.protocol_num; i++) {
+                uint8_t pb = (uint8_t)event.data.protocols[i];
+                fh = signalmon_hash_bytes(fh, &pb, 1);
+                if(!found_poller && nfc_proto_is_uid_poller(event.data.protocols[i])) {
+                    chosen = event.data.protocols[i];
+                    found_poller = true;
+                }
+            }
+            s->nfc_proto_fallback_hash = fh ? fh : 1U;
+            if(found_poller) {
+                s->nfc_pending_proto = chosen;
+                s->nfc_need_poll = 1;
+            } else {
+                s->last_hash = s->nfc_proto_fallback_hash;
+                s->event_flag = SignalmonScannerEventDetected;
+            }
         } else {
-            s->event_flag = SignalmonScannerEventUnsupported;
+            s->event_flag = SignalmonScannerEventUnidentified;
         }
     }
 }
 
+static NfcCommand nfc_finish_with_fallback(SignalmonScanner* s) {
+    if(s->nfc_proto_fallback_hash != 0) {
+        s->last_hash = s->nfc_proto_fallback_hash;
+        s->event_flag = SignalmonScannerEventDetected;
+    } else {
+        s->event_flag = SignalmonScannerEventUnidentified;
+    }
+    return NfcCommandStop;
+}
+
 static NfcCommand nfc_poll_finish_with_uid(SignalmonScanner* s, NfcProtocol proto) {
     if(!s->nfc_poller || !s->nfc_device) {
-        s->event_flag = SignalmonScannerEventUnidentified;
-        return NfcCommandStop;
+        return nfc_finish_with_fallback(s);
     }
     const NfcDeviceData* data = nfc_poller_get_data(s->nfc_poller);
     if(!data) {
-        s->event_flag = SignalmonScannerEventUnidentified;
-        return NfcCommandStop;
+        return nfc_finish_with_fallback(s);
     }
     nfc_device_set_data(s->nfc_device, proto, data);
     size_t uid_len = 0;
     const uint8_t* uid = nfc_device_get_uid(s->nfc_device, &uid_len);
     if(!uid || uid_len == 0) {
-        s->event_flag = SignalmonScannerEventUnidentified;
-        return NfcCommandStop;
+        return nfc_finish_with_fallback(s);
     }
     /* Compute one-way ephemeral hash in RAM and never keep or log the UID. */
     uint8_t proto_b = (uint8_t)proto;
@@ -107,37 +141,32 @@ static NfcCommand nfc_poller_cb(NfcGenericEvent event, void* context) {
         if(ev->type == Iso14443_3aPollerEventTypeReady) {
             return nfc_poll_finish_with_uid(s, event.protocol);
         } else if(ev->type == Iso14443_3aPollerEventTypeError) {
-            s->event_flag = SignalmonScannerEventUnidentified;
-            return NfcCommandStop;
+            return nfc_finish_with_fallback(s);
         }
     } else if(event.protocol == NfcProtocolIso14443_3b) {
         const Iso14443_3bPollerEvent* ev = (const Iso14443_3bPollerEvent*)event.event_data;
         if(ev->type == Iso14443_3bPollerEventTypeReady) {
             return nfc_poll_finish_with_uid(s, event.protocol);
         } else if(ev->type == Iso14443_3bPollerEventTypeError) {
-            s->event_flag = SignalmonScannerEventUnidentified;
-            return NfcCommandStop;
+            return nfc_finish_with_fallback(s);
         }
     } else if(event.protocol == NfcProtocolIso15693_3) {
         const Iso15693_3PollerEvent* ev = (const Iso15693_3PollerEvent*)event.event_data;
         if(ev->type == Iso15693_3PollerEventTypeReady) {
             return nfc_poll_finish_with_uid(s, event.protocol);
         } else if(ev->type == Iso15693_3PollerEventTypeError) {
-            s->event_flag = SignalmonScannerEventUnidentified;
-            return NfcCommandStop;
+            return nfc_finish_with_fallback(s);
         }
     } else if(event.protocol == NfcProtocolFelica) {
         const FelicaPollerEvent* ev = (const FelicaPollerEvent*)event.event_data;
         if(ev->type == FelicaPollerEventTypeReady) {
             return nfc_poll_finish_with_uid(s, event.protocol);
         } else if(ev->type == FelicaPollerEventTypeError) {
-            s->event_flag = SignalmonScannerEventUnidentified;
-            return NfcCommandStop;
+            return nfc_finish_with_fallback(s);
         }
     } else {
-        /* Fallback: unsupported NFC protocol family for UID read. */
-        s->event_flag = SignalmonScannerEventUnidentified;
-        return NfcCommandStop;
+        /* Fallback: accept any detected NFC protocol using its one-way protocol hash. */
+        return nfc_finish_with_fallback(s);
     }
     return NfcCommandContinue;
 }
@@ -148,21 +177,18 @@ static void rfid_read_cb(LFRFIDWorkerReadResult result, ProtocolId protocol, voi
     if(!s || !s->active) return;
     if(result == LFRFIDWorkerReadDone && s->rfid_dict) {
         size_t sz = protocol_dict_get_data_size(s->rfid_dict, protocol);
-        if(sz == 0 || sz > 64) {
-            s->event_flag = SignalmonScannerEventUnidentified;
-            return;
-        }
-        uint8_t tmp[64];
-        memset(tmp, 0, sizeof(tmp));
-        protocol_dict_get_data(s->rfid_dict, protocol, tmp, sz);
-
         uint8_t proto_b = (uint8_t)protocol;
         uint32_t h = hash_tag_prefix('R');
         h = signalmon_hash_bytes(h, &proto_b, 1);
-        h = signalmon_hash_bytes(h, tmp, sz);
-
-        /* Immediately wipe temporary tag bytes from RAM. */
-        memset(tmp, 0, sizeof(tmp));
+        if(sz > 0) {
+            size_t copy_sz = (sz > 128) ? 128 : sz;
+            uint8_t tmp[128];
+            memset(tmp, 0, sizeof(tmp));
+            protocol_dict_get_data(s->rfid_dict, protocol, tmp, copy_sz);
+            h = signalmon_hash_bytes(h, tmp, copy_sz);
+            /* Immediately wipe temporary tag bytes from RAM. */
+            memset(tmp, 0, sizeof(tmp));
+        }
 
         s->last_hash = h ? h : 1U;
         s->event_flag = SignalmonScannerEventDetected;
@@ -171,7 +197,7 @@ static void rfid_read_cb(LFRFIDWorkerReadResult result, ProtocolId protocol, voi
     }
 }
 
-/* --------------------- Infrared callback (decoded message hash) --------------------- */
+/* --------------------- Infrared callback (decoded + raw quantized hash) --------------------- */
 static void ir_rx_cb(void* context, InfraredWorkerSignal* received_signal) {
     SignalmonScanner* s = (SignalmonScanner*)context;
     if(!s || !s->active) return;
@@ -188,8 +214,22 @@ static void ir_rx_cb(void* context, InfraredWorkerSignal* received_signal) {
             s->event_flag = SignalmonScannerEventDetected;
         }
     } else {
-        /* Signal arrived, but could not be decoded into a supported IR protocol. */
-        s->event_flag = SignalmonScannerEventUnidentified;
+        /* Unknown/raw IR remote: quantize timings to 100us buckets, hash once, discard. */
+        const uint32_t* timings = NULL;
+        size_t timings_cnt = 0;
+        infrared_worker_get_raw_signal(received_signal, &timings, &timings_cnt);
+        if(timings && timings_cnt >= 4) {
+            uint32_t h = hash_tag_prefix('i');
+            size_t lim = (timings_cnt > 128) ? 128 : timings_cnt;
+            for(size_t i = 0; i < lim; i++) {
+                uint16_t bucket = (uint16_t)((timings[i] + 50U) / 100U);
+                if(bucket > 250U) bucket = 250U;
+                uint8_t b = (uint8_t)bucket;
+                h = signalmon_hash_bytes(h, &b, 1);
+            }
+            s->last_hash = h ? h : 1U;
+            s->event_flag = SignalmonScannerEventDetected;
+        }
     }
 }
 
@@ -224,7 +264,15 @@ static void subghz_rx_cb(bool level, uint32_t duration, void* context) {
         subghz_receiver_decode(s->subghz_receiver, level, duration);
     }
 
-    if(duration >= 100 && duration <= 50000) {
+    if(duration >= 100 && duration <= 20000) {
+        if(s->subghz_edges < 128U) {
+            uint32_t bucket = (duration + 50U) / 100U;
+            if(bucket > 250U) bucket = 250U;
+            uint8_t b = (uint8_t)((bucket & 0xFEU) | (level ? 1U : 0U));
+            uint32_t h = s->subghz_raw_hash;
+            h = signalmon_hash_bytes(h, &b, 1);
+            s->subghz_raw_hash = h;
+        }
         s->subghz_edges++;
         if(s->subghz_burst_start_ms == 0) {
             s->subghz_burst_start_ms = furi_get_tick();
@@ -259,7 +307,9 @@ bool signalmon_scanner_start(
     scanner->last_hash = 0;
     scanner->nfc_need_poll = 0;
     scanner->subghz_edges = 0;
+    scanner->subghz_raw_hash = hash_tag_prefix('s');
     scanner->subghz_burst_start_ms = 0;
+    scanner->nfc_proto_fallback_hash = 0;
 
     switch(category) {
     case SignalmonCatNFC:
@@ -364,19 +414,22 @@ SignalmonScannerEvent signalmon_scanner_poll(SignalmonScanner* scanner) {
         }
         scanner->nfc_poller = nfc_poller_alloc(scanner->nfc, proto);
         if(!scanner->nfc_poller) {
-            scanner->event_flag = SignalmonScannerEventUnidentified;
+            nfc_finish_with_fallback(scanner);
         } else {
             nfc_poller_start(scanner->nfc_poller, nfc_poller_cb, scanner);
         }
     }
 
-    /* Sub-GHz: if a real RF burst arrived and still no supported protocol decoded after 800ms,
-     * report SignalmonScannerEventUnidentified instead of faking a unique creature from RSSI/freq! */
+    /* Sub-GHz: decoded protocols always take priority; if a real undecoded RF burst arrives
+     * and still no protocol decoded after 800ms, hash its quantized pulse timing on the fly
+     * (zero raw recordings, zero replay) so any real remote/sensor produces a Signalmon. */
     if(scanner->category == SignalmonCatSubGHz && scanner->subghz_active &&
        scanner->event_flag == SignalmonScannerEventNone &&
-       scanner->subghz_edges >= 60U && scanner->subghz_burst_start_ms > 0) {
+       scanner->subghz_edges >= 40U && scanner->subghz_burst_start_ms > 0) {
         if((furi_get_tick() - scanner->subghz_burst_start_ms) >= furi_ms_to_ticks(800)) {
-            scanner->event_flag = SignalmonScannerEventUnidentified;
+            uint32_t h = scanner->subghz_raw_hash;
+            scanner->last_hash = h ? h : 1U;
+            scanner->event_flag = SignalmonScannerEventDetected;
         }
     }
 

@@ -127,7 +127,7 @@ static void render_title(Canvas* canvas, const SignalmonState* state) {
             AlignBottom,
             state->save.starter_chosen ? "PRESS OK" : "NEW GAME");
     }
-    canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignBottom, "v1.2");
+    canvas_draw_str_aligned(canvas, 64, 54, AlignCenter, AlignBottom, "v1.3");
     draw_footer(canvas, "", "");
 }
 
@@ -1159,7 +1159,7 @@ static void render_signalpedia(Canvas* canvas, const SignalmonState* state) {
 
 /* 12. Settings screen */
 static void render_settings(Canvas* canvas, const SignalmonState* state) {
-    draw_header(canvas, "SETTINGS", "v1.2");
+    draw_header(canvas, "SETTINGS", "v1.3");
 
     char l0[28], l1[28], l2[28];
     snprintf(l0, sizeof(l0), "Animations: %s", state->save.settings.animations_enabled ? "ON" : "OFF");

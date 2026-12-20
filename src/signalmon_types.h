@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define SIGNALMON_VERSION_MAJOR 1
-#define SIGNALMON_VERSION_MINOR 2
+#define SIGNALMON_VERSION_MINOR 3
 #define SIGNALMON_SDK_INFO      "SDK 1.5.1 / API 88.2"
 
 #define SIGNALMON_SAVE_MAGIC      0x4E4F4D53U /* "SMON" little-endian */
